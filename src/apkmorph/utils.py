@@ -1,98 +1,112 @@
-"""Utility functions used across APK Morph.
+"""Utility functions for APK Morph.
 
-Includes helpers for running Apktool, ADB, generating reports and safe file ops.
+Includes subprocess wrappers for apktool/adb with logging, report generation,
+safe file operations and the rich logging setup.
 """
 
+import logging
+import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, List
 
+from rich.console import Console
+from rich.logging import RichHandler
+
 if TYPE_CHECKING:
     from apkmorph.models import AnalysisReport
 
+console = Console()
+logger = logging.getLogger(__name__)
+
+
+def setup_logging(verbose: bool = False, debug: bool = False) -> None:
+    """Configure rich-formatted logging for the entire application.
+
+    - No flags: only WARNING+ (quiet)
+    - --verbose: INFO level with a line for every major stage
+      (decompile, cache check, LLM query, each modification, rebuild, install, rollback)
+    - --debug: DEBUG level + file paths, full tracebacks, and source locations
+
+    Uses RichHandler so output is color-coded, supports markup, and looks beautiful.
+    """
+    level = logging.DEBUG if debug else logging.INFO if verbose else logging.WARNING
+    logging.basicConfig(
+        level=level,
+        format="%(message)s",
+        handlers=[
+            RichHandler(
+                console=console,
+                show_time=True,
+                show_path=debug,
+                rich_tracebacks=True,
+                tracebacks_show_locals=debug,
+                markup=True,
+            )
+        ],
+        force=True,
+    )
+    for pkg in ("apkmorph", "apkmorph.analyzer", "apkmorph.llm", "apkmorph.patch_generator", "apkmorph.builder"):
+        logging.getLogger(pkg).setLevel(level)
+    logger.debug("Rich logging initialized at level %s", logging.getLevelName(level))
+
 
 def run_apktool(args: List[str]) -> None:
-    """Execute apktool with the provided arguments.
-
-    Raises helpful errors if the binary is missing or it fails.
-    """
+    """Run apktool with logging of the exact command."""
     cmd = ["apktool"] + args
+    logger.debug("Running: %s", " ".join(cmd))
     try:
-        subprocess.run(
-            cmd, check=True, capture_output=True, text=True, timeout=120
-        )
-    except FileNotFoundError as exc:
-        raise FileNotFoundError(
-            "apktool command not found. Install from https://ibotpeaches.github.io/Apktool/install/"
-        ) from exc
+        subprocess.run(cmd, check=True, capture_output=True)
+        logger.debug("apktool succeeded")
     except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr or "Unknown error"
-        raise RuntimeError(f"Apktool execution failed:\n{stderr}") from exc
+        stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
+        logger.error("apktool failed: %s", stderr)
+        raise
+    except FileNotFoundError:
+        logger.error("apktool not found on PATH. Please install from https://ibotpeaches.github.io/Apktool/")
+        raise
 
 
-def run_adb(args: List[str], timeout: int = 30) -> str:
-    """Run an ADB command. Returns stdout on success.
-
-    Provides specific errors for common device issues.
-    """
+def run_adb(args: List[str]) -> str:
+    """Run an adb command and return its stdout."""
     cmd = ["adb"] + args
+    logger.debug("Running adb: %s", " ".join(cmd))
     try:
-        result = subprocess.run(
-            cmd,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        return result.stdout
-    except FileNotFoundError as exc:
-        raise RuntimeError(
-            "adb not found. Please install Android platform-tools and add adb to your PATH."
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"ADB command timed out after {timeout}s") from exc
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        return result.stdout.strip()
     except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr.strip() if exc.stderr else ""
-        if "no devices" in stderr.lower() or "found" in stderr.lower():
-            raise RuntimeError(
-                "No connected Android device or emulator detected.\n"
-                "Run `adb devices` to verify connection and USB debugging."
-            ) from exc
-        raise RuntimeError(f"ADB error: {stderr or str(exc)}") from exc
+        logger.error("adb failed: %s", exc.stderr)
+        raise
+    except FileNotFoundError:
+        logger.error("adb not found. Install Android SDK platform-tools.")
+        raise
 
 
 def generate_report_md(report: "AnalysisReport") -> str:
-    """Generate a Markdown summary of the analysis report."""
-    md = f"""# APK Analysis Report
-
-**Package:** {report.package_name}
-
-**Version:** {report.version_name or 'N/A'} (code: {report.version_code or 'N/A'})
-
-**Size:** {report.size_bytes} bytes
-
-**Main Activity:** {report.main_activity or 'Not found'}
-
-## Components ({len(report.components)})
-
-"""
-    for comp in report.components[:20]:
-        md += f"- {comp}\n"
-    if len(report.components) > 20:
-        md += f"\n... and {len(report.components)-20} more.\n"
-    md += f"\n## Permissions ({len(report.permissions)})\n"
-    for perm in report.permissions:
-        md += f"- {perm}\n"
-    md += "\n## Runtime Observations\n"
-    for obs in report.runtime_observations:
-        md += f"- {obs}\n"
-    return md
+    """Generate a markdown summary of an AnalysisReport."""
+    logger.debug("Generating markdown report for package %s", report.package_name)
+    lines = [
+        f"# Analysis Report — {report.apk_path.name}",
+        "",
+        f"**Package:** `{report.package_name}`",
+        f"**Version:** {report.version_name} (code {report.version_code})",
+        f"**SDK:** minSdk {report.min_sdk} / targetSdk {report.target_sdk}",
+        f"**Main activity:** `{report.main_activity}`",
+        f"**Components:** {len(report.components)}",
+        f"**Strings extracted:** {len(report.strings)}",
+        "",
+        "## Permissions",
+    ]
+    lines.extend(f"- `{p}`" for p in report.permissions)
+    lines.append("\n## Runtime Observations")
+    observations = report.runtime_observations or ["(none — run with Frida support for live data)"]
+    lines.extend(f"- {obs}" for obs in observations[:10])
+    return "\n".join(lines)
 
 
 def safe_copytree(src: Path, dst: Path) -> None:
-    """Copy directory tree safely, skipping if source missing."""
-    if not src.exists():
-        return
-    import shutil
-
-    shutil.copytree(src, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.tmp"))
+    """Copy a directory tree, removing destination first if it exists."""
+    logger.debug("Copying tree %s → %s", src, dst)
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)

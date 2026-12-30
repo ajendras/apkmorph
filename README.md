@@ -92,16 +92,16 @@ The CLI entry point `apkmorph` is automatically installed from `pyproject.toml`.
 
 ```bash
 # 1. Analyze an APK
-apkmorph analyze sample.apk -o report.md
+apkmorph analyze sample.apk -o report.md --verbose
 
 # 2. Generate a patch plan from natural language (uses optional Frida runtime data)
-apkmorph patch "disable all analytics, remove ads and change app name" sample.apk --model gemma2
+apkmorph patch "disable all analytics, remove ads and change app name" sample.apk --model gemma2 --verbose
 
 # 3. Apply the plan, install on device and launch
-apkmorph patch "disable all analytics, remove ads and change app name" sample.apk --model gemma2 --apply --install --launch
+apkmorph patch "disable all analytics, remove ads and change app name" sample.apk --model gemma2 --apply --install --launch --verbose
 
 # 4. Batch-apply the same natural-language patch to many APKs
-apkmorph batch "disable all analytics and remove ads" *.apk --output-dir ./patched_batch --model phi3
+apkmorph batch "disable all analytics and remove ads" *.apk --output-dir ./patched_batch --model phi3 --verbose
 
 # 5. Export the plan for reuse (Python script or JSON template)
 apkmorph export plan_abc123 --format python --output remove_ads_patch.py
@@ -117,12 +117,34 @@ The resulting `patched_*.apk` is ready to install. All commands are defined in `
 
 **CLI workflow**
 
+All commands now accept `--verbose` (INFO-level rich logs of every analysis/patching stage) or `--debug` (DEBUG-level logs + full tracebacks).
+
 ```bash
-apkmorph analyze myapp.apk
-apkmorph patch "remove splash screen, disable crash reporting and empty ad strings" myapp.apk --model phi3 --apply --install --launch
+apkmorph analyze myapp.apk --verbose
+apkmorph patch "remove splash screen, disable crash reporting and empty ad strings" myapp.apk --model phi3 --apply --install --launch --verbose
 apkmorph explain plan_abc123
-apkmorph batch "disable analytics and remove ads" app1.apk app2.apk --output-dir ./patched --no-observe
+apkmorph batch "disable analytics and remove ads" app1.apk app2.apk --output-dir ./patched --no-observe --debug
 apkmorph export plan_abc123 --format python
+```
+
+**Rich-formatted logging**
+
+When `--verbose` or `--debug` is used the CLI configures a `RichHandler` that colorizes output and shows clear stage markers:
+
+- `[ANALYZER]` — decompilation, cache checks, component extraction, string resource parsing, Frida observation (or simulation)
+- `[LLM]` — prompt construction, model query, response parsing
+- `[PATCH]` — plan validation, per-modification application (Smali/XML/resources/manifest/plugins), backup/rollback
+- `[BUILDER]` — Apktool rebuild, zipalign, apksigner, device install/launch
+
+Example output (INFO level):
+```
+11:23:45 - apkmorph.analyzer - INFO - Analyzing APK: sample.apk
+11:23:46 - apkmorph.analyzer - INFO - Using cached decompilation at ...
+11:23:47 - apkmorph.llm - INFO - Querying Ollama model gemma2 for patch plan
+11:23:52 - apkmorph.patch_generator - INFO - Successfully parsed PatchPlan with 3 modifications (confidence: 0.87)
+11:23:52 - apkmorph.patch_generator - INFO - Applying modification type=resource ...
+11:23:53 - apkmorph.builder - INFO - Rebuilding decompiled directory...
+11:23:55 - apkmorph.patch_generator - INFO - Success! Signed APK: patched_...
 ```
 
 **Curated Patch Template Gallery (new)**
@@ -261,7 +283,7 @@ Process many APKs with the identical natural-language request. Each APK receives
 
 ```bash
 apkmorph batch "disable all analytics, remove ads and update app name" app1.apk app2.apk app3.apk \
-  --output-dir ./patched_batch --model phi3
+  --output-dir ./patched_batch --model phi3 --verbose
 ```
 
 The command prints a rich summary table and places `patched_*.apk` files in the requested directory.
@@ -273,7 +295,7 @@ Requests like “add INTERNET and READ_EXTERNAL_STORAGE permissions, register a 
 <details><summary>Advanced: custom keystore and simulation</summary>
 
 ```bash
-apkmorph patch "remove tracking and change strings" app.apk --apply --install --launch --model codellama
+apkmorph patch "remove tracking and change strings" app.apk --apply --install --launch --model codellama --verbose
 apkmorph apply --plan-id plan_7f3a9c --install --launch
 ```
 
@@ -303,6 +325,7 @@ builder.align_and_sign("unsigned.apk", keystore="release.jks")
 | `frida.auto_observe`    | `true`                | Whether `from_description` automatically enriches reports with runtime data |
 | `gallery.enabled`       | `true`                | Enable the curated template gallery in CLI and UI |
 | `gallery.show_confidence` | `true`              | Display template confidence scores in gallery listings |
+| `logging.level`         | `WARNING`             | Default log level; overridden by `--verbose` (INFO, shows every analysis/patching stage) or `--debug` (DEBUG + tracebacks) |
 
 Copy `config.toml.example` to `config.toml` or `~/.config/apkmorph/config.toml`.
 
@@ -353,7 +376,7 @@ flowchart TD
 │   ├── smali.py                   # SmaliEditor (extended for XML, resource string edits and custom plugins)
 │   ├── builder.py                 # APKBuilder.rebuild(), align_and_sign(), rebuild_and_sign() + install_on_device()
 │   ├── ui/app.py                  # Streamlit dashboard with uploader, diff viewer and gallery panel
-│   └── utils.py                   # run_apktool(), run_adb(), generate_report_md(), safe_copytree()
+│   └── utils.py                   # run_apktool(), run_adb(), generate_report_md(), safe_copytree() + rich logging setup
 ├── tests/
 │   ├── test_analyzer.py           # Tests decompilation, component extraction, keyword search and string_resources
 │   └── test_patch_generator.py    # Prompt construction, validation, simulate_apply() for Smali+XML+resource + batch tests + device push + rollback + new gallery tests
@@ -368,7 +391,7 @@ flowchart TD
 pytest -q
 ```
 
-Tests cover `APKAnalyzer.decompile()` accuracy on fixture APKs (including `string_resources`), cache hit/miss behaviour (including the new validity checks that skip Apktool for unchanged large APKs), parallel Smali extraction across multidex directories, `PatchGenerator` prompt construction for resource edits, `PatchPlan` validation, `simulate_apply()` dry-runs for XML/resource, the new `batch()` method (with full mocking), and the Frida runtime observation path (with realistic simulation fallback when the optional frida package is not installed). The new `test_apply_plan_rollback_on_failure` exercises the automatic backup/rollback path when `rebuild_and_sign` raises an error. The `test_apply_plan_with_device_push` (and related mocks for `install_on_device`) exercises the ADB integration. New tests for the feedback refinement loop, UI confidence element, and the curated gallery (`test_get_gallery`, `test_import_template`) have been added. Run with `pytest -q --cov` using the config in `pyproject.toml`.
+Tests cover `APKAnalyzer.decompile()` accuracy on fixture APKs (including `string_resources`), cache hit/miss behaviour (including the new validity checks that skip Apktool for unchanged large APKs), parallel Smali extraction across multidex directories, `PatchGenerator` prompt construction for resource edits, `PatchPlan` validation, `simulate_apply()` dry-runs for XML/resource, the new `batch()` method (with full mocking), and the Frida runtime observation path (with realistic simulation fallback when the optional frida package is not installed). The new `test_apply_plan_rollback_on_failure` exercises the automatic backup/rollback path when `rebuild_and_sign` raises an error. The `test_apply_plan_with_device_push` (and related mocks for `install_on_device`) exercises the ADB integration. New tests for the feedback refinement loop, UI confidence element, and the curated gallery (`test_get_gallery`, `test_import_template`) have been added. The logging tests (`test_from_description_logs_stages`, `test_apply_plan_logs_stages`) verify that `--verbose`/`--debug` produce the expected rich stage messages via `caplog`. Run with `pytest -q --cov` using the config in `pyproject.toml`.
 
 ## 📍 Roadmap
 
@@ -388,7 +411,7 @@ Tests cover `APKAnalyzer.decompile()` accuracy on fixture APKs (including `strin
 - [x] Publish curated patch template gallery that users can import with one click
 - [x] Add natural-language support for AndroidManifest.xml edits (permissions, activities, receivers) in PatchGenerator and SmaliEditor
 - [x] Extend plugin API so custom patch types can supply their own LLM prompt fragments for better domain-specific suggestions
-- [ ] Add --verbose / --debug flag to all CLI commands with rich-formatted logging of each analysis and patching stage
+- [x] Add --verbose / --debug flag to all CLI commands with rich-formatted logging of each analysis and patching stage
 - [ ] Implement response caching for identical natural-language + model combinations inside LLMClient to speed up repeated queries
 - [ ] Expand test_patch_generator.py with new tests exercising manifest edits, plugin dispatch, and custom keystore flows
 - [ ] Add troubleshooting section to README.md covering common Android SDK tool errors, cache issues, and model download failures
