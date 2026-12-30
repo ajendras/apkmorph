@@ -34,7 +34,10 @@ include = ["apkmorph*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-addopts = "-q --tb=no"
+# --tb=short (not --tb=no): with --tb=no pytest hides the ERRORS section,
+# so collection failures (e.g. an ImportError in a test module) show up in
+# CI only as "1 error during collection" with no cause.
+addopts = "-q --tb=short"
 
 [tool.ruff]
 line-length = 100
