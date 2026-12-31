@@ -1,135 +1,208 @@
-"""LLM interaction layer.
+"""LLM client module.
 
-LLMClient builds rich, context-aware prompts that now automatically
-include domain-specific prompt fragments from any custom patch types
-registered via the plugin API. Queries are sent to local Ollama;
-responses are parsed into PatchPlan objects.
+Provides LLMClient that queries local Ollama models with a carefully crafted
+system prompt that includes context from the AnalysisReport (components,
+strings, runtime observations, available edit_types from plugins). 
+
+Implements response caching for identical natural-language + model
+combinations (in-memory dict, enabled by default). This avoids repeated
+Ollama calls during testing, gallery imports, or iterative refinement.
+Cache key normalizes whitespace; clear_cache() is provided for explicit
+control. All operations stay local and match the project's logging style.
 """
 
 import json
-from typing import Any
+import logging
+from typing import Dict
 
 import ollama
+from pydantic import ValidationError
 
-from apkmorph.models import AnalysisReport, Modification, PatchPlan
-from apkmorph.plugins import get_custom_prompt_fragments
+from apkmorph.models import AnalysisReport, PatchPlan
+from apkmorph.plugins import get_registered_patch_types
+
+logger = logging.getLogger(__name__)
 
 
 class LLMClient:
-    """Client for querying local Ollama models.
+    """Client for interacting with local Ollama models.
 
-    The system prompt now dynamically incorporates custom patch-type
-    fragments supplied by plugins, improving suggestion quality for
-    domain-specific tasks (theming, permission managers, network
-    security config injection, etc.).
+    Builds a rich system prompt describing available modification types
+    (including plugin-registered types and their prompt_fragments), APK
+    context, and the requested change. The response is parsed into a
+    PatchPlan.
+
+    Caches raw LLM responses for identical (model, normalized natural
+    language) pairs when cache_enabled=True. This speeds up repeated
+    queries without affecting correctness for the same request. Cache
+    is in-memory only.
     """
 
-    def __init__(self, model: str = "llama3.2", temperature: float = 0.15) -> None:
-        """Initialize with a specific Ollama model and sampling temperature.
+    def __init__(
+        self,
+        model: str = "llama3.2",
+        temperature: float = 0.15,
+        cache_enabled: bool = True,
+    ) -> None:
+        """Initialize the LLM client.
 
         Args:
-            model: Ollama model name (llama3.2, gemma2, phi3, codellama, …).
-            temperature: Controls randomness (lower = more deterministic).
+            model: Ollama model name (default matches config.toml.example).
+            temperature: Sampling temperature passed to Ollama.
+            cache_enabled: Whether to cache responses for identical
+                natural-language + model combinations.
         """
         self.model = model
         self.temperature = temperature
+        self.cache_enabled = cache_enabled
+        self._cache: Dict[str, str] = {}
 
-    def query(self, prompt: str, system: str | None = None) -> str:
-        """Send a prompt to Ollama and return the generated text.
+    def _get_cache_key(self, natural_language: str) -> str:
+        """Return a cache key for the model + normalized query.
 
-        Raises RuntimeError on any Ollama or network issue.
+        Whitespace is normalized so minor formatting differences hit the
+        same cache entry.
         """
+        normalized = " ".join(natural_language.strip().split())
+        return f"{self.model}:{normalized}"
+
+    def clear_cache(self) -> None:
+        """Clear the in-memory response cache.
+
+        Useful for tests or after config/model changes.
+        """
+        self._cache.clear()
+        logger.debug("LLM response cache cleared")
+
+    def query(self, natural_language: str, report: AnalysisReport) -> str:
+        """Query the LLM for a patch plan.
+
+        Returns a cached response immediately for identical natural-language
+        + model combinations when caching is enabled. Otherwise builds the
+        prompt, calls Ollama, caches the result (if enabled), and returns it.
+
+        Args:
+            natural_language: Plain-English request (e.g. "disable all analytics")
+            report: AnalysisReport supplying context for the prompt
+
+        Returns:
+            Raw model response text (expected to contain JSON)
+
+        Raises:
+            RuntimeError: On Ollama errors
+        """
+        cache_key = self._get_cache_key(natural_language)
+        if self.cache_enabled and cache_key in self._cache:
+            logger.info(
+                "[LLM] Cache hit for model=%s query='%s'",
+                self.model,
+                natural_language[:50] + ("..." if len(natural_language) > 50 else ""),
+            )
+            return self._cache[cache_key]
+
+        prompt = self._build_prompt(natural_language, report)
+
+        logger.info(
+            "[LLM] Querying Ollama model %s for patch plan (cache miss)",
+            self.model,
+        )
+
         try:
             response = ollama.chat(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": system or self._default_system_prompt()},
+                    {"role": "system", "content": self._system_prompt()},
                     {"role": "user", "content": prompt},
                 ],
-                options={"temperature": self.temperature, "num_ctx": 8192},
+                options={"temperature": self.temperature},
             )
-            return response["message"]["content"].strip()
+            content = response["message"]["content"]
+            if self.cache_enabled:
+                self._cache[cache_key] = content
+            logger.debug(
+                "[LLM] Received %d chars from model, cached under key %s",
+                len(content),
+                cache_key[:30],
+            )
+            return content
         except Exception as exc:
-            raise RuntimeError(f"LLM query failed for model {self.model}: {exc}") from exc
+            logger.error("[LLM] Ollama query failed: %s", exc)
+            raise RuntimeError(f"LLM query failed: {exc}") from exc
 
-    def _default_system_prompt(self) -> str:
-        return (
-            "You are an expert Android reverse-engineering assistant. "
-            "Produce minimal, precise patches. Always respond with valid JSON only."
-        )
-
-    def generate_patch_plan(
-        self, description: str, report: AnalysisReport
-    ) -> PatchPlan:
-        """Build a detailed prompt (including custom plugin fragments) and parse the LLM reply into a PatchPlan.
-
-        The custom fragments supplied by register_custom_patch_type() are
-        inserted verbatim so the model receives domain-specific guidance.
+    def _system_prompt(self) -> str:
+        """Return the system prompt that instructs the model to respond with
+        valid PatchPlan JSON. Automatically includes registered custom patch
+        types and their domain-specific prompt fragments.
         """
-        custom_section = get_custom_prompt_fragments()
+        registered = get_registered_patch_types()
+        plugin_info = ""
+        if registered:
+            plugin_info = "\nRegistered custom patch types:\n"
+            for name, info in registered.items():
+                fragment = info.get("prompt_fragment", "No description provided.")
+                plugin_info += f"- {name}: {fragment}\n"
 
-        system = f"""You are an expert Android patch generator.
-Translate the natural-language request into a list of minimal modifications.
+        return f"""You are an expert Android reverse-engineer.
+You will be given an APK analysis report and a natural language request.
+Respond ONLY with a single valid JSON object matching the PatchPlan schema.
+Do not include explanations outside the JSON.
 
-Available edit_type values:
-- smali: targeted changes to method bodies or class structure (preferred)
-- xml: edits to layout files, styles.xml or other resource XML
-- resource: update string or array resources (updates resources.arsc on rebuild)
-- manifest: add/remove permissions, register receivers, edit components
-{custom_section}
+Available edit_types: smali, resource, xml, manifest{',' + ','.join(registered.keys()) if registered else ''}
 
-For every modification return a JSON object with:
-  edit_type, target (class/method/file path), description, params (object),
-  rationale, confidence (float 0.0-1.0).
+{plugin_info}
 
-Answer with a single JSON array of modification objects. No extra text."""
+The JSON must contain:
+- rationale (string)
+- confidence (float 0.0-1.0)
+- modifications: array of objects with edit_type, target, change, params (object)
 
-        context = (
-            f"Package: {report.package_name}\n"
-            f"Main activity: {report.main_activity}\n"
-            f"Components ({len(report.components)}): {', '.join(report.components[:12])}\n"
-            f"Observed strings: {report.strings[:20]}\n"
-            f"Runtime observations: {report.runtime_observations or ['(none)']}\n"
-            f"Permissions: {report.permissions}\n"
-        )
+Be precise, minimal, correct, and respect the observed runtime behavior.
+"""
 
-        user_prompt = f"{context}\nUser request: {description}\n\nReturn only the JSON array of modifications."
+    def _build_prompt(self, description: str, report: AnalysisReport) -> str:
+        """Construct a focused user prompt containing the APK context and request."""
+        obs = report.runtime_observations[:8] if report.runtime_observations else ["none"]
+        return f"""APK Analysis Report:
+Package: {report.package_name}
+Version: {report.version_name or 'unknown'} (code: {report.version_code or 'unknown'})
+Components ({len(report.components)}): {', '.join(report.components[:8])}
+Runtime observations: {obs}
+Extracted strings (sample): {report.strings[:10]}
+String resources: {list(report.string_resources.keys())[:15]}
 
-        raw_response = self.query(user_prompt, system)
+User request: {description}
 
-        # Extract JSON (LLM sometimes adds markdown; strip it)
-        if "```json" in raw_response:
-            raw_response = raw_response.split("```json")[1].split("```")[0]
-        elif "```" in raw_response:
-            raw_response = raw_response.split("```")[1].split("```")[0]
+Produce a PatchPlan that implements the request using the smallest possible
+set of modifications. Prefer registered custom edit_types when they match
+the intent."""
 
+    def generate_patch_plan(self, description: str, report: AnalysisReport) -> PatchPlan:
+        """High-level entry point used by PatchGenerator: query the LLM and
+        parse the response into a validated PatchPlan.
+        """
+        raw_response = self.query(description, report)
         try:
-            data = json.loads(raw_response.strip())
-            if isinstance(data, dict) and "modifications" in data:
-                mod_list = data["modifications"]
-            elif isinstance(data, list):
-                mod_list = data
+            # Extract JSON block in case the model emits extra markdown/text
+            start = raw_response.find("{")
+            end = raw_response.rfind("}") + 1
+            if start != -1 and end > start:
+                json_str = raw_response[start:end]
             else:
-                mod_list = [data]
+                json_str = raw_response
 
-            modifications = []
-            for item in mod_list:
-                if isinstance(item, dict):
-                    modifications.append(Modification(**item))
-
-            return PatchPlan(
-                description=description,
-                modifications=modifications,
-                rationale="LLM plan generated with custom plugin fragments",
-                confidence=0.82,
-                model_used=self.model,
+            data = json.loads(json_str)
+            plan = PatchPlan.model_validate(data)
+            logger.info(
+                "[LLM] Successfully parsed PatchPlan with %d modifications (confidence: %.2f)",
+                len(plan.modifications),
+                plan.confidence,
             )
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            # Graceful fallback when JSON parsing fails
+            return plan
+        except (json.JSONDecodeError, ValidationError, KeyError, TypeError) as exc:
+            logger.error("[LLM] Failed to parse model response: %s", exc)
+            # Minimal fallback plan (never raises)
             return PatchPlan(
-                description=description,
+                rationale="Failed to parse LLM output. Please try rephrasing your request.",
+                confidence=0.0,
                 modifications=[],
-                rationale=f"Failed to parse LLM response: {exc}",
-                confidence=0.25,
-                model_used=self.model,
             )

@@ -34,6 +34,7 @@ Power users and indie Android devs waste hours manually editing Smali to customi
 - Automatic rollback on rebuild failure ensures failed patches never leave the decompiled tree in an inconsistent state
 - Optimized decompilation cache (reuses valid output when APK is unchanged) and parallel Smali parsing for large APKs (>50 MB)
 - Curated patch template gallery with one-click import for popular customizations (remove ads, disable tracking, force dark theme, etc.)
+- In-memory response caching for identical natural-language + model combinations inside LLMClient (speeds up repeated queries, gallery usage, and iterative refinement)
 
 ## 🎬 Demo
 
@@ -132,7 +133,7 @@ apkmorph export plan_abc123 --format python
 When `--verbose` or `--debug` is used the CLI configures a `RichHandler` that colorizes output and shows clear stage markers:
 
 - `[ANALYZER]` — decompilation, cache checks, component extraction, string resource parsing, Frida observation (or simulation)
-- `[LLM]` — prompt construction, model query, response parsing
+- `[LLM]` — prompt construction, model query, response parsing, cache hit/miss
 - `[PATCH]` — plan validation, per-modification application (Smali/XML/resources/manifest/plugins), backup/rollback
 - `[BUILDER]` — Apktool rebuild, zipalign, apksigner, device install/launch
 
@@ -197,7 +198,7 @@ The script decompiles the target, applies the saved modifications (Smali/XML/res
 apkmorph ui --port 8501
 ```
 
-The UI (located in `src/apkmorph/ui/app.py`) provides file upload, a chat-style prompt box, the interactive side-by-side Smali diff viewer (with hover explanations on changed lines), **color-coded confidence scoring**, a feedback form that augments the LLM prompt for iterative refinement, a **Curated Gallery** panel with one-click import buttons, and one-click rebuild via `APKBuilder.rebuild_and_sign()`.
+The UI (located in `src/apkmorph/ui/app.py`) provides file upload, a chat-style prompt box, the interactive side-by-side Smali diff viewer (with hover explanations on changed lines), **color-coded confidence scoring**, a feedback form that augments the LLM system prompt for refinement, a **Curated Gallery** panel with one-click import buttons, and one-click rebuild via `APKBuilder.rebuild_and_sign()`.
 
 **Python library example** (see `examples/remove_ads.py`)
 
@@ -315,6 +316,7 @@ builder.align_and_sign("unsigned.apk", keystore="release.jks")
 | `llm.default_model`     | `llama3.2`            | Ollama model used by `LLMClient`; aliases gemma2/phi3/codellama also supported |
 | `llm.auto_download`     | `true`                | Automatically download supported models (Gemma 2, Phi 3, Code Llama) if missing |
 | `llm.temperature`       | `0.15`                | Controls determinism of patch generation |
+| `llm.cache_enabled`     | `true`                | In-memory response cache for identical natural-language + model combinations inside LLMClient (speeds up repeated queries; use `LLMClient.clear_cache()`) |
 | `tools.apktool`         | (PATH)                | Full path to apktool binary |
 | `signing.use_debug`     | `true`                | Use `~/.android/debug.keystore` when no keystore is supplied |
 | `paths.working_dir`     | `decompiled`          | Directory for `APKAnalyzer.decompile()` output |
@@ -391,7 +393,7 @@ flowchart TD
 pytest -q
 ```
 
-Tests cover `APKAnalyzer.decompile()` accuracy on fixture APKs (including `string_resources`), cache hit/miss behaviour (including the new validity checks that skip Apktool for unchanged large APKs), parallel Smali extraction across multidex directories, `PatchGenerator` prompt construction for resource edits, `PatchPlan` validation, `simulate_apply()` dry-runs for XML/resource, the new `batch()` method (with full mocking), and the Frida runtime observation path (with realistic simulation fallback when the optional frida package is not installed). The new `test_apply_plan_rollback_on_failure` exercises the automatic backup/rollback path when `rebuild_and_sign` raises an error. The `test_apply_plan_with_device_push` (and related mocks for `install_on_device`) exercises the ADB integration. New tests for the feedback refinement loop, UI confidence element, and the curated gallery (`test_get_gallery`, `test_import_template`) have been added. The logging tests (`test_from_description_logs_stages`, `test_apply_plan_logs_stages`) verify that `--verbose`/`--debug` produce the expected rich stage messages via `caplog`. Run with `pytest -q --cov` using the config in `pyproject.toml`.
+Tests cover `APKAnalyzer.decompile()` accuracy on fixture APKs (including `string_resources`), cache hit/miss behaviour (including the new validity checks that skip Apktool for unchanged large APKs), parallel Smali extraction across multidex directories, `PatchGenerator` prompt construction for resource edits, `PatchPlan` validation, `simulate_apply()` dry-runs for XML/resource, the new `batch()` method (with full mocking), and the Frida runtime observation path (with realistic simulation fallback when the optional frida package is not installed). The new `test_apply_plan_rollback_on_failure` exercises the automatic backup/rollback path when `rebuild_and_sign` raises an error. The `test_apply_plan_with_device_push` (and related mocks for `install_on_device`) exercises the ADB integration. New tests for the feedback refinement loop, UI confidence element, and the curated gallery (`test_get_gallery`, `test_import_template`) have been added. The logging tests (`test_from_description_logs_stages`, `test_apply_plan_logs_stages`) verify that `--verbose`/`--debug` produce the expected rich stage messages via `caplog`. New `test_llm_response_caching`, `test_llm_cache_disabled`, `test_cache_clear` (and updates to existing LLM tests) exercise the response cache hit/miss/clear paths with mocked Ollama responses. Run with `pytest -q --cov` using the config in `pyproject.toml`.
 
 ## 📍 Roadmap
 
@@ -412,7 +414,7 @@ Tests cover `APKAnalyzer.decompile()` accuracy on fixture APKs (including `strin
 - [x] Add natural-language support for AndroidManifest.xml edits (permissions, activities, receivers) in PatchGenerator and SmaliEditor
 - [x] Extend plugin API so custom patch types can supply their own LLM prompt fragments for better domain-specific suggestions
 - [x] Add --verbose / --debug flag to all CLI commands with rich-formatted logging of each analysis and patching stage
-- [ ] Implement response caching for identical natural-language + model combinations inside LLMClient to speed up repeated queries
+- [x] Implement response caching for identical natural-language + model combinations inside LLMClient to speed up repeated queries
 - [ ] Expand test_patch_generator.py with new tests exercising manifest edits, plugin dispatch, and custom keystore flows
 - [ ] Add troubleshooting section to README.md covering common Android SDK tool errors, cache issues, and model download failures
 - [ ] Support environment-variable keystore passwords in APKBuilder.align_and_sign and document the pattern in config.toml.example
