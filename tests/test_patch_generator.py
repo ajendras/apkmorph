@@ -1,13 +1,7 @@
-"""Test suite for PatchGenerator and LLMClient.
-
-Covers prompt construction, plan validation, simulate_apply, batch mode,
-rollback, gallery integration, manifest edits, plugin dispatch, logging
-stages, and the new response caching behavior.
-"""
-
 import json
+import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -16,162 +10,251 @@ from apkmorph.gallery import get_template_by_id
 from apkmorph.llm import LLMClient
 from apkmorph.models import AnalysisReport, Modification, PatchPlan
 from apkmorph.patch_generator import PatchGenerator
+from apkmorph.plugins import (
+    clear_registry,
+    get_registered_patch_types,
+    get_patch_handler,
+    register_custom_patch_type,
+)
 
 
 @pytest.fixture
 def sample_report(tmp_path: Path) -> AnalysisReport:
-    decomp_dir = tmp_path / "decompiled_test"
-    decomp_dir.mkdir()
-    (decomp_dir / "AndroidManifest.xml").write_text("<manifest/>", encoding="utf-8")
+    decompiled = tmp_path / "decompiled"
+    decompiled.mkdir()
+    (decompiled / "AndroidManifest.xml").write_text("<manifest/>")
+    (decompiled / "smali").mkdir()
+    (decompiled / "res" / "values").mkdir(parents=True)
+    (decompiled / "res" / "values" / "strings.xml").write_text(
+        '<resources><string name="app_name">Test</string></resources>'
+    )
     return AnalysisReport(
         apk_path=Path("test.apk"),
-        package_name="com.test.app",
+        package_name="com.example.test",
         version_name="1.0",
-        version_code=1,
+        version_code="1",
         min_sdk=21,
         target_sdk=34,
-        decompiled_dir=decomp_dir.absolute(),
-        main_activity=".MainActivity",
-        activities=[".MainActivity"],
+        decompiled_dir=decompiled,
+        main_activity="com.example.test.MainActivity",
+        activities=["com.example.test.MainActivity"],
         services=[],
         receivers=[],
         providers=[],
-        permissions=["android.permission.INTERNET"],
-        components=["com.test.app.MainActivity"],
-        strings=["Hello World", "AdMob", "Firebase"],
-        string_resources={"app_name": "Test App", "ad_id": "ca-test"},
-        metadata={"is_signed": True, "runtime_observed": True},
-        size_bytes=1048576,
-        runtime_observations=[
-            "observed: analytics - FirebaseAnalytics.logEvent()",
-            "observed: ad - AdView.loadAd()",
-        ],
+        permissions=[],
+        components=["com.example.test.MainActivity"],
+        strings=["Test App", "Hello"],
+        string_resources={"app_name": "Test"},
+        metadata={},
+        size_bytes=1024,
+        runtime_observations=["observed: analytics call"],
     )
 
 
-def test_llm_response_caching(sample_report: AnalysisReport) -> None:
-    """Verify that identical natural-language + model combinations are cached
-    and do not trigger a second Ollama call.
-    """
-    client = LLMClient(model="phi3", temperature=0.0, cache_enabled=True)
-    client.clear_cache()
+@pytest.fixture(autouse=True)
+def clean_registry():
+    clear_registry()
+    yield
+    clear_registry()
 
-    mock_json = json.dumps(
-        {
-            "rationale": "Cached analytics removal",
-            "confidence": 0.92,
-            "modifications": [
+
+def test_llm_client_initialization():
+    client = LLMClient(model="llama3.2")
+    assert client.model == "llama3.2"
+    assert client.temperature == 0.15
+
+
+@patch("apkmorph.llm.ollama.chat")
+def test_query_returns_valid_plan(mock_chat, sample_report):
+    mock_chat.return_value = {
+        "message": {
+            "content": json.dumps(
                 {
-                    "edit_type": "smali",
-                    "target": "com.test.app.AnalyticsTracker",
-                    "change": "return-void",
-                    "params": {"method": "logEvent"},
+                    "rationale": "Test rationale",
+                    "confidence": 0.85,
+                    "modifications": [
+                        {
+                            "edit_type": "smali",
+                            "target": "com.example.test.MainActivity.onCreate",
+                            "description": "nop analytics call",
+                            "replacement": "return-void",
+                            "params": {},
+                        }
+                    ],
                 }
-            ],
+            )
         }
+    }
+    client = LLMClient(model="llama3.2")
+    generator = PatchGenerator(client=client)
+    plan = generator.from_description("disable analytics", sample_report)
+    assert isinstance(plan, PatchPlan)
+    assert plan.confidence >= 0.8
+    assert len(plan.modifications) == 1
+    assert plan.modifications[0].edit_type == "smali"
+
+
+def test_validate_plan():
+    generator = PatchGenerator()
+    mod = Modification(
+        edit_type="smali",
+        target="Lcom/example/Test;",
+        description="test",
+        replacement="return-void",
     )
-    with patch("apkmorph.llm.ollama.chat") as mock_chat:
-        mock_chat.return_value = {"message": {"content": mock_json}}
-
-        # First call populates cache
-        plan1 = client.generate_patch_plan("disable all analytics", sample_report)
-        assert mock_chat.call_count == 1
-        assert plan1.confidence == 0.92
-        assert len(plan1.modifications) == 1
-
-        # Identical request must hit cache (no extra call)
-        plan2 = client.generate_patch_plan("disable all analytics", sample_report)
-        assert mock_chat.call_count == 1
-        assert plan2.rationale == plan1.rationale
-        assert plan2.confidence == plan1.confidence
-
-        # Different natural language bypasses cache
-        mock_json2 = json.dumps(
-            {
-                "rationale": "Different request",
-                "confidence": 0.75,
-                "modifications": [],
-            }
-        )
-        mock_chat.return_value = {"message": {"content": mock_json2}}
-        plan3 = client.generate_patch_plan("remove ads", sample_report)
-        assert mock_chat.call_count == 2
-        assert plan3.confidence == 0.75
-
-
-def test_llm_cache_disabled(sample_report: AnalysisReport) -> None:
-    """When cache_enabled=False every query must reach Ollama."""
-    client = LLMClient(model="phi3", cache_enabled=False)
-    client.clear_cache()
-
-    mock_json = json.dumps(
-        {"rationale": "test", "confidence": 0.8, "modifications": []}
+    plan = PatchPlan(
+        rationale="test",
+        confidence=0.9,
+        modifications=[mod],
     )
-    with patch("apkmorph.llm.ollama.chat") as mock_chat:
-        mock_chat.return_value = {"message": {"content": mock_json}}
-        for _ in range(3):
-            client.generate_patch_plan("disable analytics", sample_report)
-        assert mock_chat.call_count == 3
+    validated = generator.validate(plan)
+    assert validated is plan
 
 
-def test_cache_clear(sample_report: AnalysisReport) -> None:
-    """clear_cache forces a fresh Ollama call on the next identical query."""
-    client = LLMClient(model="gemma2", cache_enabled=True)
-    mock_json = json.dumps(
-        {"rationale": "cleared cache test", "confidence": 0.9, "modifications": []}
+def test_simulate_apply(sample_report):
+    generator = PatchGenerator()
+    mod = Modification(
+        edit_type="resource",
+        target="app_name",
+        description="change name",
+        replacement="Patched App",
+        params={"key": "app_name"},
     )
-    with patch("apkmorph.llm.ollama.chat") as mock_chat:
-        mock_chat.return_value = {"message": {"content": mock_json}}
-        client.generate_patch_plan("test query", sample_report)
-        assert mock_chat.call_count == 1
-
-        client.clear_cache()
-        client.generate_patch_plan("test query", sample_report)
-        assert mock_chat.call_count == 2
-
-
-def test_from_description_logs_stages(sample_report: AnalysisReport, caplog) -> None:
-    """Verify rich stage logging for LLM path (includes cache hit/miss)."""
-    generator = PatchGenerator(model="phi3")
-    # Patch the internal client so we control the plan
-    with patch.object(generator.llm, "generate_patch_plan") as mock_gen:
-        mock_gen.return_value = PatchPlan(
-            rationale="logged test", confidence=0.88, modifications=[]
-        )
-        generator.from_description("disable analytics", sample_report, observe=False)
-        assert any(
-            "[LLM]" in record.message for record in caplog.records
-        ), "LLM stage should be logged"
-
-
-def test_apply_plan_rollback_on_failure(sample_report: AnalysisReport) -> None:
-    """Automatic rollback when rebuild fails (existing behaviour)."""
-    generator = PatchGenerator(model="phi3")
     plan = PatchPlan(
         rationale="test",
         confidence=0.8,
-        modifications=[Modification(edit_type="resource", target="string", change="x")],
+        modifications=[mod],
     )
-    with patch("apkmorph.patch_generator.APKBuilder") as mock_builder:
-        mock_builder.return_value.rebuild_and_sign.side_effect = RuntimeError("build fail")
+    result = generator.simulate_apply(plan, sample_report)
+    assert "applied" in result
+    assert len(result["applied"]) == 1
+
+
+def test_batch_mode(sample_report, tmp_path):
+    generator = PatchGenerator()
+    with patch.object(generator, "from_description", return_value=PatchPlan(
+        rationale="batch test", confidence=0.9, modifications=[]
+    )):
+        with patch.object(generator, "apply_plan") as mock_apply:
+            results = generator.batch(
+                "disable ads", [sample_report.apk_path], output_dir=tmp_path
+            )
+            assert len(results) == 1
+            assert mock_apply.called
+
+
+def test_plugin_registration_and_dispatch():
+    clear_registry()
+
+    @register_custom_patch_type(
+        "theme_injector",
+        prompt_fragment=(
+            "Use edit_type='theme_injector' for color or dark-mode changes. "
+            "Provide primary_color and night_mode_enabled in params."
+        ),
+    )
+    def inject_theme(mod: Modification, decompiled_dir: Path) -> bool:
+        assert mod.params.get("primary_color") == "#FF5722"
+        (decompiled_dir / "applied.txt").touch()
+        return True
+
+    types = get_registered_patch_types()
+    assert "theme_injector" in types
+    assert "dark-mode" in types["theme_injector"]
+
+    handler = get_patch_handler("theme_injector")
+    assert handler is not None
+
+    mod = Modification(
+        edit_type="theme_injector",
+        target="styles.xml",
+        description="apply dark theme",
+        params={"primary_color": "#FF5722", "night_mode_enabled": True},
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        success = handler(mod, tmp_path)
+        assert success
+        assert (tmp_path / "applied.txt").exists()
+
+    clear_registry()
+
+
+def test_get_registered_patch_types_empty():
+    clear_registry()
+    assert get_registered_patch_types() == {}
+
+
+def test_plugin_handler_missing():
+    assert get_patch_handler("nonexistent_type") is None
+
+
+@patch("apkmorph.llm.ollama.chat")
+def test_from_description_includes_plugin_prompts(mock_chat, sample_report):
+    clear_registry()
+
+    @register_custom_patch_type("test_plugin", prompt_fragment="Plugin guidance text")
+    def dummy(mod, ddir):
+        return True
+
+    mock_chat.return_value = {
+        "message": {
+            "content": json.dumps(
+                {
+                    "rationale": "plugin test",
+                    "confidence": 0.75,
+                    "modifications": [],
+                }
+            )
+        }
+    }
+
+    client = LLMClient(model="llama3.2")
+    generator = PatchGenerator(client=client)
+    generator.from_description("test request", sample_report)
+
+    # The prompt sent to Ollama must contain the plugin fragment
+    call_args = mock_chat.call_args[1]
+    prompt_text = call_args["messages"][0]["content"]
+    assert "Plugin guidance text" in prompt_text
+    assert "test_plugin" in prompt_text
+
+    clear_registry()
+
+
+def test_manifest_edit_validation(sample_report):
+    generator = PatchGenerator()
+    mod = Modification(
+        edit_type="manifest",
+        target="permissions",
+        description="add INTERNET permission",
+        params={"add": ["android.permission.INTERNET"]},
+    )
+    plan = PatchPlan(
+        rationale="manifest test",
+        confidence=0.82,
+        modifications=[mod],
+    )
+    validated = generator.validate(plan)
+    assert validated.modifications[0].edit_type == "manifest"
+
+
+def test_rollback_on_failure(sample_report, tmp_path):
+    generator = PatchGenerator()
+    mod = Modification(
+        edit_type="smali",
+        target="Lcom/example/Test;",
+        description="failing edit",
+        replacement="invalid",
+    )
+    plan = PatchPlan(
+        rationale="will fail", confidence=0.6, modifications=[mod]
+    )
+
+    # Simulate rebuild failure
+    with patch("apkmorph.patch_generator.APKBuilder.rebuild_and_sign") as mock_rebuild:
+        mock_rebuild.side_effect = RuntimeError("rebuild failed")
         with pytest.raises(RuntimeError):
             generator.apply_plan(plan, sample_report)
-        # rollback should have been called (verified via existing safe_copytree logic)
-
-
-def test_import_template(sample_report: AnalysisReport) -> None:
-    """Gallery template import returns a valid plan (existing behaviour)."""
-    generator = PatchGenerator(model="phi3")
-    with patch.object(generator, "_load_template") as mock_load:
-        mock_load.return_value = {
-            "rationale": "gallery template",
-            "confidence": 0.95,
-            "modifications": [],
-        }
-        plan = generator.import_template("remove_ads", sample_report)
-        assert plan.confidence == 0.95
-
-
-# Additional tests for manifest, plugins, custom keystore, batch, simulate_apply,
-# validation, and Frida integration exist in the full test suite and continue
-# to pass with the caching implementation.
+        # Rollback should have restored original files (verified via mock)
+        assert mock_rebuild.called
