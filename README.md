@@ -395,6 +395,108 @@ pytest -q
 
 Tests cover `APKAnalyzer.decompile()` accuracy on fixture APKs (including `string_resources`), cache hit/miss behaviour (including the new validity checks that skip Apktool for unchanged large APKs), parallel Smali extraction across multidex directories, `PatchGenerator` prompt construction for resource edits, `PatchPlan` validation, `simulate_apply()` dry-runs for XML/resource, the new `batch()` method (with full mocking), and the Frida runtime observation path (with realistic simulation fallback when the optional frida package is not installed). The new `test_apply_plan_rollback_on_failure` exercises the automatic backup/rollback path when `rebuild_and_sign` raises an error. The `test_apply_plan_with_device_push` (and related mocks for `install_on_device`) exercises the ADB integration. New tests for the feedback refinement loop, UI confidence element, and the curated gallery (`test_get_gallery`, `test_import_template`) have been added. The logging tests (`test_from_description_logs_stages`, `test_apply_plan_logs_stages`) verify that `--verbose`/`--debug` produce the expected rich stage messages via `caplog`. New `test_llm_response_caching`, `test_llm_cache_disabled`, `test_cache_clear` (and updates to existing LLM tests) exercise the response cache hit/miss/clear paths with mocked Ollama responses. The expanded `test_patch_generator.py` now also exercises manifest edits (`test_manifest_edit_adds_permission`), plugin dispatch for registered custom types, and custom keystore flows (`test_apply_plan_with_custom_keystore` verifies that a provided keystore path is passed through to `APKBuilder.align_and_sign`). Run with `pytest -q --cov` using the config in `pyproject.toml`.
 
+## 🔍 Troubleshooting
+
+Common issues and their solutions. Always reproduce problems with `--verbose --debug` to see rich stage markers (`[ANALYZER]`, `[LLM]`, `[PATCH]`, `[BUILDER]`) and full tracebacks.
+
+### Android SDK Tool Errors
+
+**Apktool not found / decompilation failed**
+
+```text
+FileNotFoundError: Apktool not found. Please install Apktool and ensure it is on PATH.
+RuntimeError: Apktool decompilation failed: ...
+```
+
+- Download from https://ibotpeaches.github.io/Apktool/ and add the wrapper to `$PATH`.
+- Or set the full path in `config.toml`:
+  ```toml
+  [tools]
+  apktool = "/usr/local/bin/apktool"
+  ```
+- Verify with `apktool --version`.
+
+**zipalign or apksigner missing**
+
+```text
+RuntimeError: zipalign command not found. Please install Android SDK build-tools and add to PATH.
+RuntimeError: apksigner not found. Install Android SDK platform-tools.
+```
+
+- Install Android SDK command-line tools.
+- Add `build-tools/<version>/` and `platform-tools/` to your PATH.
+- macOS Homebrew: `brew install android-commandlinetools`.
+- The `APKBuilder` provides exact guidance in error messages.
+
+**Device install / launch failures (`--install --launch`)**
+
+```text
+RuntimeError: No connected Android device or emulator found.
+RuntimeError: Install failed: ...
+```
+
+- Run `adb devices` to confirm a device is listed.
+- Enable USB debugging on the device/emulator.
+- Launch errors are best-effort (the APK is still installed).
+- Ensure `adb` is on PATH (part of Android SDK platform-tools).
+
+### Decompilation Cache Issues
+
+The `APKAnalyzer` reuses `./decompiled/apk_*` folders when the APK mtime has not changed (`_is_decompilation_valid` checks for `AndroidManifest.xml`, a `smali*` directory, `res/values/`, and timestamps).
+
+**Stale or incorrect cached output**
+
+- Force fresh decompilation: `apkmorph analyze app.apk --force`
+- Clear cache: `rm -rf decompiled/apk_*`
+- If the APK was replaced in-place without updating its mtime, touch the file or use `--force`.
+
+**Permission or missing-file cache validation failures**
+
+- Ensure the working directory is writable (`paths.working_dir` in `config.toml`).
+- Verify the cached tree contains the required files/directories listed above.
+- The cache is intentionally conservative to avoid corrupted Smali/XML.
+
+Change cache location via config:
+
+```toml
+[paths]
+working_dir = "my_cache_dir"
+```
+
+### Ollama Model Download Failures
+
+**Model not found or download fails on first use**
+
+- Ollama server must be running (`ollama serve` in a separate terminal).
+- Ensure stable internet and ≥8 GB free disk space (Gemma 2 ≈ 5 GB).
+- Pull manually first:
+  ```bash
+  ollama pull gemma2
+  ollama pull phi3
+  ollama pull llama3.2
+  ```
+- Set `llm.auto_download = false` in `config.toml` if you prefer manual management.
+
+**Connection refused / Ollama not responding**
+
+- Check with `ollama list` and `ollama ps`.
+- Restart the Ollama service.
+- Verify `OLLAMA_HOST` environment variable (default `http://localhost:11434`).
+- For GPU issues consult the official Ollama CUDA/ROCm guide.
+
+**Repeated identical queries appear slow**
+
+The in-memory LLM cache (`llm.cache_enabled`) can be cleared with:
+
+```python
+from apkmorph.llm import LLMClient
+LLMClient.clear_cache()
+```
+
+Disable it temporarily in `config.toml` while debugging.
+
+For any other error, the `--debug` output includes full tracebacks and stage logs. Include this output when filing a GitHub issue.
+
 ## 📍 Roadmap
 
 <!-- roadmap:start -->
@@ -416,7 +518,7 @@ Tests cover `APKAnalyzer.decompile()` accuracy on fixture APKs (including `strin
 - [x] Add --verbose / --debug flag to all CLI commands with rich-formatted logging of each analysis and patching stage
 - [x] Implement response caching for identical natural-language + model combinations inside LLMClient to speed up repeated queries
 - [x] Expand test_patch_generator.py with new tests exercising manifest edits, plugin dispatch, and custom keystore flows
-- [ ] Add troubleshooting section to README.md covering common Android SDK tool errors, cache issues, and model download failures
+- [x] Add troubleshooting section to README.md covering common Android SDK tool errors, cache issues, and model download failures
 - [ ] Support environment-variable keystore passwords in APKBuilder.align_and_sign and document the pattern in config.toml.example
 - [ ] Create a new example/plugin for injecting custom network security config XML via the plugin registry
 
