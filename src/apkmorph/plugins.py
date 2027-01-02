@@ -1,93 +1,98 @@
-"""Custom patch type plugin registry.
+"""Plugin registry for custom patch handlers.
 
-Provides a decorator-based API for registering new edit_type handlers.
-LLMClient automatically pulls registered types + their prompt_fragments
-to enrich the system prompt. SmaliEditor dispatches unknown edit_types
-to the registered handler. All operations are local and the registry
-is cleared only in tests.
+Provides a decorator-based extension system so that users (and gallery templates)
+can introduce new edit_type values. The decorator optionally accepts a
+prompt_fragment that is automatically injected into the LLM system prompt,
+giving the model domain-specific guidance on when to emit the new type and
+what parameters to supply.
 
-Consistent with the extensibility documented in README.md (theme_injector
-example, manifest edits, plugin dispatch tests).
+get_custom_patch_handler() is used internally by PatchGenerator and SmaliEditor
+to dispatch modifications. All operations are local and the registry lives for
+the lifetime of the Python process.
 """
 
-from typing import Any, Callable, Dict, Optional
-from functools import wraps
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, Dict, Optional
 
 from apkmorph.models import Modification
 
-
-# Global registry: edit_type -> {"handler": func, "prompt_fragment": str}
-_registry: Dict[str, Dict[str, Any]] = {}
+# Global registries populated by the decorator. Using a leading underscore
+# keeps the implementation detail out of the public namespace while still
+# allowing test access via the getter functions.
+_HANDLERS: Dict[str, Callable[[Modification, Path], bool]] = {}
+_PROMPT_FRAGMENTS: Dict[str, str] = {}
 
 
 def register_custom_patch_type(
     edit_type: str, prompt_fragment: str = ""
 ) -> Callable:
-    """Decorator to register a custom patch handler.
+    """Decorator to register a new custom patch type.
 
-    The handler receives a Modification and the decompiled Path and must
-    return True on success. The prompt_fragment (if supplied) is injected
-    into the LLM system prompt so the model knows when to emit the custom
-    edit_type and what parameters to provide.
+    The decorated callable must have the signature
+    (mod: Modification, decompiled_dir: Path) -> bool and should return
+    True on success. Side-effects are applied directly to the decompiled
+    tree (Smali edits, XML changes, resource updates, etc.).
 
-    Args:
-        edit_type: Identifier used in PatchPlan (e.g. "theme_injector").
-        prompt_fragment: Domain-specific guidance for the LLM.
+    If a prompt_fragment is supplied it is merged into the LLM system prompt
+    so the model learns the semantics of the new edit_type.
 
-    Returns:
-        The original function (decorated for registration).
+    Registration is idempotent; calling the decorator again for the same
+    edit_type will replace the previous handler and fragment.
+
+    Example:
+        @register_custom_patch_type(
+            "theme_injector",
+            prompt_fragment=(
+                "Use edit_type='theme_injector' for color or night-mode "
+                "requests. Supply params.primary_color, params.night_mode_enabled."
+            )
+        )
+        def inject_theme(mod: Modification, decompiled_dir: Path) -> bool:
+            ...
     """
-    if not edit_type or not isinstance(edit_type, str):
-        raise ValueError("edit_type must be a non-empty string")
-
     def decorator(func: Callable[[Modification, Path], bool]) -> Callable:
-        _registry[edit_type] = {
-            "handler": func,
-            "prompt_fragment": prompt_fragment.strip(),
-        }
-
-        @wraps(func)
-        def wrapper(mod: Modification, decompiled_dir: Path) -> bool:
-            return func(mod, decompiled_dir)
-
-        return wrapper
+        _HANDLERS[edit_type] = func
+        if prompt_fragment.strip():
+            _PROMPT_FRAGMENTS[edit_type] = prompt_fragment.strip()
+        return func
 
     return decorator
 
 
-def get_registered_patch_types() -> Dict[str, str]:
-    """Return mapping of registered edit_type -> prompt_fragment.
+def get_custom_patch_handler(edit_type: str) -> Optional[Callable[[Modification, Path], bool]]:
+    """Return the registered handler for the given edit_type or None.
 
-    Only types that supply a non-empty fragment are returned. Called by
-    LLMClient to build a richer system prompt that includes custom patch
-    types. This is the missing symbol that caused the ImportError in
-    test collection.
+    Called by PatchGenerator.apply_modification() (and by SmaliEditor) to
+    dispatch custom patch logic. Returns None for built-in types (smali,
+    xml, resource, manifest) so the caller falls back to the default path.
     """
-    return {
-        name: info["prompt_fragment"]
-        for name, info in _registry.items()
-        if info.get("prompt_fragment")
-    }
+    return _HANDLERS.get(edit_type)
 
 
-def get_handler_for_type(edit_type: str) -> Optional[Callable[[Modification, Path], bool]]:
-    """Return the registered handler for an edit_type or None.
+def get_custom_prompt_fragments() -> Dict[str, str]:
+    """Return a copy of all registered prompt fragments.
 
-    Used by SmaliEditor.apply_modification() to dispatch custom types
-    (manifest edits, theme_injector, etc.).
+    Used by LLMClient and PatchGenerator when constructing the system prompt.
+    This makes custom patch types fully discoverable by the model without
+    any hard-coded strings.
     """
-    entry = _registry.get(edit_type)
-    if entry and callable(entry.get("handler")):
-        return entry["handler"]
-    return None
+    return dict(_PROMPT_FRAGMENTS)
 
 
-def list_registered_types() -> list[str]:
-    """Return list of all registered custom edit_types (for tests)."""
-    return list(_registry.keys())
+def list_registered_plugins() -> list[str]:
+    """Return the list of all currently registered custom edit_type names.
+
+    Useful for debugging, gallery metadata, or UI display of available
+    extensions.
+    """
+    return list(_HANDLERS.keys())
 
 
-def _reset_registry() -> None:
-    """Clear the registry. For use in tests only."""
-    _registry.clear()
+def clear_registry() -> None:
+    """Clear all registered handlers and fragments.
+
+    Intended for test isolation only; never call from production code.
+    """
+    _HANDLERS.clear()
+    _PROMPT_FRAGMENTS.clear()
