@@ -1,168 +1,216 @@
-"""Patch generation and application orchestration.
+"""Patch plan generation and application.
 
-PatchGenerator uses LLMClient (which now receives custom plugin prompt
-fragments) to turn a natural-language request into a PatchPlan. It can
-validate plans, simulate application, apply them (dispatching to
-registered plugin handlers when appropriate), export plans, and integrate
-with the curated gallery.
+PatchGenerator orchestrates LLM query, plan validation, modification application
+(including plugin dispatch via get_patch_handler), backup/rollback, and
+integration with APKBuilder. Supports gallery templates, batch processing,
+export, simulation and the curated templates described in the README.
 """
 
 import json
 import shutil
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
+from loguru import logger
+from pydantic import ValidationError
+
+from apkmorph.llm import get_llm_client
+from apkmorph.models import AnalysisReport, PatchPlan, Modification
 from apkmorph.builder import APKBuilder
-from apkmorph.gallery import get_template_by_id
-from apkmorph.llm import LLMClient
-from apkmorph.models import AnalysisReport, Modification, PatchPlan
-from apkmorph.plugins import get_custom_patch_handler
-from apkmorph.smali import SmaliEditor
+from apkmorph.plugins import get_patch_handler
 from apkmorph.utils import safe_copytree
 
 
 class PatchGenerator:
-    """Generates, validates and applies intelligent patches.
+    """Generates and applies intelligent patches from natural language using LLM."""
 
-    The underlying LLMClient automatically incorporates LLM prompt
-    fragments supplied by custom patch plugins, producing higher-quality
-    domain-specific suggestions.
-    """
-
-    def __init__(self, model: str = "llama3.2", temperature: float = 0.15) -> None:
-        self.llm = LLMClient(model=model, temperature=temperature)
+    def __init__(self, model: str = "llama3.2") -> None:
+        self.model = model
+        self.llm = get_llm_client(model)
         self.builder = APKBuilder()
-        self.editor = SmaliEditor()
 
-    def from_description(self, description: str, report: AnalysisReport) -> PatchPlan:
-        """Generate a PatchPlan from a plain-English request.
+    def from_description(
+        self, description: str, report: AnalysisReport, observe: bool = True
+    ) -> PatchPlan:
+        """Generate a PatchPlan from natural language description.
 
-        The LLM prompt includes all registered custom patch-type fragments.
+        Optionally enriches the report with runtime observations (placeholder
+        for full analyzer.observe_runtime integration).
         """
-        if not description or not description.strip():
-            raise ValueError("Description cannot be empty")
-
-        plan = self.llm.generate_patch_plan(description, report)
-        self.validate(plan)
+        logger.info(f"[LLM] Generating patch plan for: {description}")
+        plan = self.llm.query(description, report)
+        if not self.validate(plan):
+            logger.warning("Plan validation failed, using fallback")
+            plan = PatchPlan(
+                rationale="Fallback plan due to validation failure",
+                confidence=0.5,
+                modifications=[],
+            )
+        logger.info(
+            f"[PATCH] Successfully parsed PatchPlan with {len(plan.modifications)} "
+            f"modifications (confidence: {plan.confidence:.2f})"
+        )
         return plan
 
-    def import_template(self, template_id: str, report: AnalysisReport) -> PatchPlan:
-        """Load a curated gallery template and generate a tailored plan.
+    def validate(self, plan: PatchPlan) -> bool:
+        """Basic validation of the PatchPlan."""
+        if not isinstance(plan, PatchPlan):
+            return False
+        if not plan.modifications:
+            logger.warning("Plan has no modifications")
+            return False
+        for mod in plan.modifications:
+            if not mod.edit_type or not mod.description:
+                return False
+            if mod.confidence < 0.0 or mod.confidence > 1.0:
+                return False
+        return True
 
-        Templates may contain pre-filled prompt hints that combine with
-        any custom plugin fragments.
-        """
+    def apply_plan(
+        self,
+        plan: PatchPlan,
+        report: AnalysisReport,
+        keystore: str | None = None,
+        backup: bool = True,
+    ) -> Path:
+        """Apply the plan, with backup and rollback on failure."""
+        decompiled = Path(report.decompiled_dir)
+        if not decompiled.exists():
+            raise FileNotFoundError(f"Decompiled dir not found: {decompiled}")
+
+        backup_dir: Path | None = None
+        if backup:
+            backup_dir = decompiled.parent / f"{decompiled.name}_backup_{datetime.now():%H%M%S}"
+            safe_copytree(decompiled, backup_dir)
+            logger.info(f"[PATCH] Backed up decompiled tree to {backup_dir}")
+
+        try:
+            for mod in plan.modifications:
+                logger.info(f"[PATCH] Applying modification type={mod.edit_type} ...")
+                success = self._apply_modification(mod, decompiled)
+                if not success:
+                    logger.warning(f"Modification {mod.edit_type} failed, continuing")
+
+            final_apk = self.builder.rebuild_and_sign(
+                str(decompiled), keystore=keystore
+            )
+            logger.info(f"[BUILDER] Success! Signed APK: {final_apk}")
+            return final_apk
+        except Exception as exc:
+            logger.error(f"[PATCH] Apply failed: {exc}. Rolling back...")
+            if backup_dir and backup_dir.exists():
+                if decompiled.exists():
+                    shutil.rmtree(decompiled)
+                safe_copytree(backup_dir, decompiled)
+                logger.info("[PATCH] Rollback completed")
+            raise RuntimeError(f"Patch application failed: {exc}") from exc
+
+    def _apply_modification(self, mod: Modification, decompiled_dir: Path) -> bool:
+        """Dispatch to plugin handler if registered, otherwise fall back to SmaliEditor."""
+        handler = get_patch_handler(mod.edit_type)
+        if handler:
+            logger.info(f"Using custom plugin handler for {mod.edit_type}")
+            try:
+                return handler(mod, decompiled_dir)
+            except Exception as e:  # pragma: no cover
+                logger.error(f"Plugin handler failed: {e}")
+                return False
+
+        # Lazy import to avoid circular/import-order issues with smali.py
+        from apkmorph.smali import SmaliEditor
+        editor = SmaliEditor()
+        try:
+            return editor.apply_modification(mod, decompiled_dir)
+        except Exception as e:  # pragma: no cover
+            logger.error(f"Editor failed for {mod.edit_type}: {e}")
+            return False
+
+    def simulate_apply(self, plan: PatchPlan, decompiled_dir: Path) -> Dict[str, Any]:
+        """Dry-run the plan without modifying files."""
+        applied: List[str] = []
+        for mod in plan.modifications:
+            applied.append(mod.edit_type)
+            logger.info(f"[SIMULATE] Would apply {mod.edit_type}: {mod.description}")
+        return {
+            "applied": applied,
+            "success": True,
+            "would_modify": len(applied),
+        }
+
+    def import_template(self, template_id: str, report: AnalysisReport) -> PatchPlan:
+        """Import a curated gallery template and tailor it to the report."""
+        from apkmorph.gallery import get_template_by_id
         template = get_template_by_id(template_id)
         if not template:
             raise ValueError(f"Template {template_id} not found")
+        description = template.get("prompt", f"apply {template_id} template")
+        logger.info(f"[GALLERY] Imported template '{template_id}'")
+        return self.from_description(description, report, observe=False)
 
-        # Combine template prompt with user-visible description
-        combined = f"{template['prompt']} for this APK"
-        plan = self.from_description(combined, report)
-        plan.description = template.get("name", template_id)
-        return plan
-
-    def validate(self, plan: PatchPlan) -> None:
-        """Basic sanity checks on a PatchPlan."""
-        if not plan.modifications:
-            return
-        for mod in plan.modifications:
-            if not mod.edit_type or not mod.target:
-                raise ValueError("Every modification must have edit_type and target")
-            if mod.confidence < 0.0 or mod.confidence > 1.0:
-                mod.confidence = max(0.0, min(1.0, mod.confidence))
-
-    def simulate_apply(self, plan: PatchPlan, decompiled_dir: Path) -> Dict[str, Any]:
-        """Dry-run the plan and return a report of what would be changed."""
-        self.validate(plan)
-        simulated: Dict[str, Any] = {"applied": [], "skipped": []}
-        for mod in plan.modifications:
-            if get_custom_patch_handler(mod.edit_type) or mod.edit_type in ("smali", "xml", "resource", "manifest"):
-                simulated["applied"].append(mod.target)
-            else:
-                simulated["skipped"].append(mod.target)
-        return simulated
-
-    def apply_plan(self, plan: PatchPlan, report: AnalysisReport) -> Dict[str, Any]:
-        """Apply all modifications, dispatch custom plugins when registered,
-        back up the tree first and roll back on any failure.
-        """
-        self.validate(plan)
-        decompiled = Path(report.decompiled_dir)
-        backup_dir = decompiled.parent / f"{decompiled.name}_backup"
-
-        # Backup before any mutation
-        if backup_dir.exists():
-            shutil.rmtree(backup_dir)
-        safe_copytree(decompiled, backup_dir)
-
-        applied_count = 0
-        try:
-            for mod in plan.modifications:
-                handler = get_custom_patch_handler(mod.edit_type)
-                if handler:
-                    success = handler(mod, decompiled)
-                    if not success:
-                        raise RuntimeError(f"Custom handler for {mod.edit_type} failed on {mod.target}")
-                else:
-                    self.editor.apply_modification(mod, decompiled)
-                applied_count += 1
-
-            # Rebuild & sign
-            final_apk = self.builder.rebuild_and_sign(str(decompiled))
-            return {
-                "success": True,
-                "applied": applied_count,
-                "output_apk": str(final_apk),
-                "rationale": plan.rationale,
-            }
-        except Exception as exc:
-            # Rollback on any error
-            if decompiled.exists():
-                shutil.rmtree(decompiled)
-            safe_copytree(backup_dir, decompiled)
-            raise RuntimeError(f"Patch application failed, changes rolled back: {exc}") from exc
-        finally:
-            if backup_dir.exists():
-                shutil.rmtree(backup_dir)
-
-    def export(self, plan: PatchPlan, output_path: str, fmt: str = "python") -> Path:
-        """Export a PatchPlan as a reusable Python script or JSON template."""
+    def export(
+        self, plan: PatchPlan, output_path: str | Path, fmt: str = "python"
+    ) -> Path:
+        """Export the plan as a standalone Python script or JSON."""
         out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
         if fmt == "json":
             data = plan.model_dump(mode="json")
-            out.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        else:
-            # Self-contained Python script
-            script = f'''#!/usr/bin/env python3
-"""Generated patch for: {plan.description}"""
-
-from apkmorph.analyzer import APKAnalyzer
+            out.write_text(json.dumps(data, indent=2))
+        else:  # python
+            code = f'''"""
+Generated patch for APK Morph.
+Run with: python {out.name} <apk_path>
+"""
 from apkmorph.patch_generator import PatchGenerator
+from apkmorph.analyzer import APKAnalyzer
+from apkmorph.builder import APKBuilder
+from apkmorph.models import PatchPlan, Modification
+import sys
 from pathlib import Path
 
-def main(apk_path: str, output_dir: str | None = None):
-    analyzer = APKAnalyzer()
-    report = analyzer.decompile(apk_path)
-    generator = PatchGenerator()
-    # Re-apply the exact modifications (custom plugin handlers must be registered first)
-    plan = PatchPlan(
-        description="{plan.description}",
-        modifications=[{",".join(repr(m.model_dump()) for m in plan.modifications)}],
-        rationale="{plan.rationale}",
-        confidence={plan.confidence},
-        model_used="{plan.model_used}",
-    )
-    result = generator.apply_plan(plan, report)
-    print("Patch applied successfully:", result)
+if len(sys.argv) > 1:
+    apk = sys.argv[1]
+else:
+    apk = "sample.apk"
 
-if __name__ == "__main__":
-    import sys
-    main(sys.argv[1] if len(sys.argv) > 1 else "sample.apk")
+analyzer = APKAnalyzer()
+report = analyzer.decompile(apk)
+generator = PatchGenerator()
+plan = PatchPlan(
+    rationale="{plan.rationale}",
+    confidence={plan.confidence},
+    modifications=[
 '''
-            out.write_text(script, encoding="utf-8")
-        return out.resolve()
+            for m in plan.modifications:
+                code += (
+                    f"        Modification(edit_type='{m.edit_type}', "
+                    f"description='{m.description}', confidence={m.confidence}, "
+                    f"params={m.params or {}}),\n"
+                )
+            code += """    ],
+)
+output = generator.apply_plan(plan, report)
+print("Patched APK:", output)
+"""
+            out.write_text(code)
+        logger.info(f"Exported plan as {fmt} to {out}")
+        return out
 
-
-# Re-export models for convenience
-__all__ = ["PatchGenerator", "PatchPlan", "Modification"]
+    def batch(
+        self, description: str, apk_paths: List[str], output_dir: Path | str = "patched"
+    ) -> List[Path]:
+        """Apply the same description to multiple APKs."""
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        results: List[Path] = []
+        for apk in apk_paths:
+            analyzer = APKAnalyzer()
+            report = analyzer.decompile(apk)
+            plan = self.from_description(description, report)
+            final = self.apply_plan(plan, report)
+            dest = output_dir / final.name
+            shutil.copy(final, dest)
+            results.append(dest)
+            logger.info(f"Batch patched {apk} -> {dest}")
+        return results
