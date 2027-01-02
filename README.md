@@ -228,6 +228,11 @@ builder = APKBuilder()
 final_apk = builder.rebuild_and_sign(str(report.decompiled_dir))
 print("Signed APK:", final_apk)
 
+# For custom keystore use the KEYSTORE_PASSWORD environment variable (see Configuration)
+# import os
+# os.environ["KEYSTORE_PASSWORD"] = "yourpassword"
+# final_apk = builder.rebuild_and_sign(str(report.decompiled_dir), keystore="release.jks")
+
 # Direct push to device (new)
 builder.install_on_device(str(final_apk), report.package_name, report.main_activity)
 print("Installed and launched on device")
@@ -301,10 +306,12 @@ apkmorph apply --plan-id plan_7f3a9c --install --launch
 ```
 
 ```python
+import os
 plan = generator.from_description("strip analytics and update resource strings", report)
 simulation = generator.simulate_apply(plan, report.decompiled_dir)
 print(simulation["applied"])
 builder = APKBuilder()
+os.environ["KEYSTORE_PASSWORD"] = "my-super-secret-pass"
 builder.align_and_sign("unsigned.apk", keystore="release.jks")
 ```
 </details>
@@ -319,6 +326,7 @@ builder.align_and_sign("unsigned.apk", keystore="release.jks")
 | `llm.cache_enabled`     | `true`                | In-memory response cache for identical natural-language + model combinations inside LLMClient (speeds up repeated queries; use `LLMClient.clear_cache()`) |
 | `tools.apktool`         | (PATH)                | Full path to apktool binary |
 | `signing.use_debug`     | `true`                | Use `~/.android/debug.keystore` when no keystore is supplied |
+| `signing.keystore_password` | `$KEYSTORE_PASSWORD` | Read from environment variable; falls back to "android" (debug) or "changeit" (custom). See config.toml.example for details. |
 | `paths.working_dir`     | `decompiled`          | Directory for `APKAnalyzer.decompile()` output |
 | `paths.build_dir`       | `builds`              | Intermediate artifacts for `APKBuilder` |
 | `ui.port`               | `8501`                | Streamlit server port (passed to `apkmorph ui --port`) |
@@ -330,6 +338,8 @@ builder.align_and_sign("unsigned.apk", keystore="release.jks")
 | `logging.level`         | `WARNING`             | Default log level; overridden by `--verbose` (INFO, shows every analysis/patching stage) or `--debug` (DEBUG + tracebacks) |
 
 Copy `config.toml.example` to `config.toml` or `~/.config/apkmorph/config.toml`.
+
+**Note on keystore passwords**: Passwords are never stored in the config file. Set the `KEYSTORE_PASSWORD` environment variable when using a custom keystore with `APKBuilder.align_and_sign()` or the CLI `--keystore` option. This is the secure pattern for local and CI use.
 
 Plugin registration is done in Python code (see **Custom patch plugins** above); no TOML entries required.
 
@@ -519,7 +529,7 @@ For any other error, the `--debug` output includes full tracebacks and stage log
 - [x] Implement response caching for identical natural-language + model combinations inside LLMClient to speed up repeated queries
 - [x] Expand test_patch_generator.py with new tests exercising manifest edits, plugin dispatch, and custom keystore flows
 - [x] Add troubleshooting section to README.md covering common Android SDK tool errors, cache issues, and model download failures
-- [ ] Support environment-variable keystore passwords in APKBuilder.align_and_sign and document the pattern in config.toml.example
+- [x] Support environment-variable keystore passwords in APKBuilder.align_and_sign and document the pattern in config.toml.example
 - [ ] Create a new example/plugin for injecting custom network security config XML via the plugin registry
 
 > 🤖 This roadmap is worked through continuously — ideas and PRs welcome!

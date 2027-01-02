@@ -4,6 +4,7 @@ APKBuilder orchestrates Apktool rebuild, zipalign, and apksigner steps.
 Uses test keystore when none is provided. All operations are local.
 """
 
+import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -76,10 +77,13 @@ class APKBuilder:
     def align_and_sign(
         self, apk_path: str, keystore: str | None = None
     ) -> Path:
-        """Align APK with zipalign and sign it.
+        """Align APK with zipalign and sign it with apksigner.
 
-        If keystore is None, uses the standard Android debug keystore
-        (~/.android/debug.keystore) with password 'android'.
+        If keystore is None, uses ~/.android/debug.keystore with password
+        'android' (can be overridden by setting KEYSTORE_PASSWORD env var).
+        For a custom keystore the password is taken from the KEYSTORE_PASSWORD
+        environment variable (falls back to "changeit"). This is the recommended
+        secure pattern for production builds and CI environments.
 
         Args:
             apk_path: Path to the unsigned APK
@@ -89,7 +93,7 @@ class APKBuilder:
             Path to the final signed and aligned APK
 
         Raises:
-            FileNotFoundError: If input APK or required tools are missing
+            FileNotFoundError: If input APK or keystore is missing
             RuntimeError: On alignment or signing failure with actionable message
         """
         apk = Path(apk_path).resolve()
@@ -120,20 +124,21 @@ class APKBuilder:
         # 2. Sign
         if keystore is None:
             ks_path = self._test_keystore
-            ks_pass = "android"
+            ks_pass = os.environ.get("KEYSTORE_PASSWORD") or "android"
             alias = "androiddebugkey"
             if not ks_path.exists():
                 raise RuntimeError(
                     f"Default debug keystore not found at {ks_path}.\n"
                     "Either run: keytool -genkey -v -keystore ~/.android/debug.keystore "
                     '-storepass android -alias androiddebugkey -keyalg RSA -keysize 2048\n'
-                    "or provide --keystore on the command line."
+                    "or provide --keystore on the command line (and set the "
+                    "KEYSTORE_PASSWORD environment variable)."
                 )
         else:
-            ks_path = Path(keystore)
+            ks_path = Path(keystore).resolve()
             if not ks_path.exists():
                 raise FileNotFoundError(f"Keystore not found: {ks_path}")
-            ks_pass = "changeit"  # common default; production users should supply via env
+            ks_pass = os.environ.get("KEYSTORE_PASSWORD") or "changeit"
             alias = "upload"
 
         try:
@@ -178,7 +183,8 @@ class APKBuilder:
     ) -> Path:
         """Convenience one-shot: rebuild then align+sign.
 
-        Used by the UI and example scripts.
+        Used by the UI and example scripts. Keystore password is read from
+        the KEYSTORE_PASSWORD environment variable when needed.
         """
         unsigned = self.rebuild(decompiled_dir, str(self.build_dir / output_name))
         signed = self.align_and_sign(str(unsigned), keystore)

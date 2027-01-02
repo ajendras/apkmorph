@@ -1,14 +1,24 @@
+# Example configuration for APK Morph.
+# Copy this file to config.toml in the project root or to
+# ~/.config/apkmorph/config.toml and edit as needed.
+
 [llm]
 default_model = "llama3.2"
 auto_download = true
 temperature = 0.15
+cache_enabled = true
 
 [tools]
-apktool = "apktool"
+# apktool = "/usr/local/bin/apktool"  # optional full path
 
 [signing]
 use_debug = true
-keystore = "~/.android/debug.keystore"
+# keystore_password is **not** configured in TOML for security reasons.
+# Instead, set the environment variable KEYSTORE_PASSWORD before running
+# commands that use a custom keystore:
+#     KEYSTORE_PASSWORD=yoursecretpass apkmorph patch ... --keystore release.jks
+# For the default debug keystore the built-in password "android" is used
+# (overridable the same way with the env var).
 
 [paths]
 working_dir = "decompiled"
@@ -27,4 +37,6 @@ auto_observe = true
 [gallery]
 enabled = true
 show_confidence = true
-default_templates = ["remove_ads", "disable_analytics", "dark_theme"]
+
+[logging]
+level = "WARNING"
